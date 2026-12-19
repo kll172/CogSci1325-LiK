@@ -1,0 +1,234 @@
+---
+format:
+  typst:
+    keep-typ: false
+    include-in-header: _header.typ
+    include-before-body: _before.typ
+    toc: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+invisible(Sys.setlocale("LC_ALL", "C.UTF-8"))
+library(tidyverse)
+library(hexbin)
+library(readxl)
+library(patchwork)
+library(broom)
+
+# colours used throughout (match the typst header)
+pal <- c(loneliness = "#5b3f8c", anxiety = "#e76f51", depression = "#264653")
+
+theme_info <- theme_minimal(base_size = 11, base_family = "Inter") +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    plot.subtitle = element_text(colour = "grey35"),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom",
+    plot.background = element_rect(fill = "white", colour = NA)
+  )
+theme_set(theme_info)
+
+raw <- read_excel("Akram_et_al_2023_Student_MH_Data_UK_SciData.xlsx", guess_max = 5000)
+
+d <- raw |>
+  transmute(
+    age = Age,
+    sex = factor(Sex, levels = 1:3, labels = c("Male", "Female", "Other")),
+    course = if_else(Course_Type == 1, "Undergraduate", "Postgraduate / other"),
+    loneliness = UCLA3_Loneliness,
+    anxiety = GAD7_Anxiety,
+    depression = PHQ9_Depression,
+    sleep = SCI_Insomnia
+  ) |>
+  mutate(
+    # loneliness groups use the cut-offs given by the dataset authors (Cacioppo approach)
+    lonely_group = case_when(
+      loneliness <= 39 ~ "Not lonely\n(score 20-39)",
+      loneliness <= 51 ~ "Moderately lonely\n(score 40-51)",
+      TRUE             ~ "Lonely\n(score 52-80)"
+    ) |> factor(levels = c("Not lonely\n(score 20-39)", "Moderately lonely\n(score 40-51)", "Lonely\n(score 52-80)")),
+    anx_mod = anxiety >= 10,
+    dep_mod = depression >= 10
+  )
+
+# headline numbers
+n_all   <- nrow(d)
+r_anx   <- cor(d$loneliness, d$anxiety)
+r_dep   <- cor(d$loneliness, d$depression)
+fmt_r   <- \(x) sub("^0", "", sprintf("%.2f", x))
+pct     <- \(x) paste0(round(100 * x), "%")
+
+grp <- d |> group_by(lonely_group) |>
+  summarise(n = n(), anx = mean(anx_mod), dep = mean(dep_mod), .groups = "drop")
+pct_f   <- round(100 * mean(d$sex == "Female"))
+```
+
+```{r fig-hex}
+# Figure 1: scatter (hexbin) of loneliness vs depression and vs anxiety
+hex <- function(y, lab, col, r) {
+  ggplot(d, aes(loneliness, .data[[y]])) +
+    geom_hex(bins = 22) +
+    geom_smooth(method = "lm", colour = col, linewidth = 1.3, se = FALSE) +
+    scale_fill_gradient(low = "grey90", high = col, name = "Students") +
+    labs(x = "Loneliness score (20 to 80)", y = lab,
+         title = paste0("r = ", fmt_r(r))) +
+    theme(legend.position = "none")
+}
+p_dep <- hex("depression", "Depression score (0 to 27)", pal[["depression"]], r_dep)
+p_anx <- hex("anxiety", "Anxiety score (0 to 21)", pal[["anxiety"]], r_anx)
+ggsave("figures/fig_hex.png", p_dep + p_anx, width = 7.4, height = 2.7, dpi = 300, device = ragg::agg_png)
+```
+
+```{r fig-bars}
+# Figure 2: share above the screening cut-off by loneliness group
+bar_dat <- grp |>
+  pivot_longer(c(anx, dep), names_to = "outcome", values_to = "share") |>
+  mutate(outcome = recode(outcome, anx = "Anxiety (GAD-7 10+)", dep = "Depression (PHQ-9 10+)"))
+
+p_bar <- ggplot(bar_dat, aes(lonely_group, share, fill = outcome)) +
+  geom_col(position = position_dodge(.75), width = .68) +
+  geom_text(aes(label = pct(share)), position = position_dodge(.75), vjust = -.5,
+            fontface = "bold", size = 3.6) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1), expand = c(0, 0)) +
+  scale_fill_manual(values = c("Anxiety (GAD-7 10+)" = pal[["anxiety"]],
+                               "Depression (PHQ-9 10+)" = pal[["depression"]]), name = NULL) +
+  labs(x = NULL, y = "Share scoring 10 or more")
+ggsave("figures/fig_bars.png", p_bar + theme(legend.direction = "vertical", axis.text.x = element_text(size = 8)), width = 4.0, height = 3.7, dpi = 300, device = ragg::agg_png)
+```
+
+```{r fig-robust}
+# Figure 3: does the link hold in subgroups, and after adjusting for sleep, age, sex?
+sub_r <- bind_rows(
+  d |> mutate(g = "Everyone"),
+  d |> filter(sex == "Female") |> mutate(g = "Women"),
+  d |> filter(sex == "Male") |> mutate(g = "Men"),
+  d |> filter(course == "Undergraduate") |> mutate(g = "Undergraduates"),
+  d |> filter(course != "Undergraduate") |> mutate(g = "Postgraduate / other")
+) |>
+  group_by(g) |>
+  summarise(n = n(),
+            Anxiety = cor(loneliness, anxiety), Depression = cor(loneliness, depression),
+            .groups = "drop") |>
+  pivot_longer(c(Anxiety, Depression), names_to = "outcome", values_to = "r") |>
+  mutate(g = factor(g, levels = rev(c("Everyone", "Women", "Men", "Undergraduates", "Postgraduate / other"))))
+
+p_rob <- ggplot(sub_r, aes(r, g, colour = outcome)) +
+  geom_point(size = 3.6, position = position_dodge(.5)) +
+  scale_colour_manual(values = c(Anxiety = pal[["anxiety"]], Depression = pal[["depression"]]), name = NULL) +
+  scale_x_continuous(limits = c(.3, .8), breaks = seq(.3, .8, .1)) +
+  labs(x = "Correlation with loneliness (r)", y = NULL)
+ggsave("figures/fig_robust.png", p_rob + theme(legend.direction = "vertical"), width = 4.0, height = 3.7, dpi = 300, device = ragg::agg_png)
+
+# adjusted effect of +1 SD loneliness (about 12 points), controlling for age, sex, and sleep
+dd <- filter(d, sex != "Other")
+adj_a <- coef(lm(anxiety ~ scale(loneliness) + age + sex + sleep, dd))[["scale(loneliness)"]]
+adj_d <- coef(lm(depression ~ scale(loneliness) + age + sex + sleep, dd))[["scale(loneliness)"]]
+sd_l  <- sd(d$loneliness)
+```
+
+```{=typst}
+#block(width: 100%, fill: purple, radius: 10pt, inset: 16pt)[
+  #text(fill: white, size: 24pt, weight: "bold")[Feeling alone, feeling low: loneliness, depression and anxiety in university students]
+]
+```
+
+```{r stats, results='asis'}
+# Typst blocks that contain computed numbers are written from R so the values are never typed by hand
+emit <- function(...) cat("```{=typst}\n", sprintf(...), "\n```\n\n", sep = "")
+
+emit('#v(8pt)
+#grid(columns: (1fr, 1fr, 1fr), gutter: 10pt,
+  stat([%s], [link between loneliness and *depression*], teal),
+  stat([%s], [link between loneliness and *anxiety*], coral),
+  stat([%s], [UK university students surveyed], purple)
+)', fmt_r(r_dep), fmt_r(r_anx), format(n_all, big.mark = ","))
+
+emit('#section[The question]
+*Do students who feel lonelier also report more depression and anxiety?*
+Loneliness is common at university: moving away from home and building a new social world is hard.
+Depression and anxiety are also very common in students. If they rise together, loneliness might be a useful warning sign, and a target for support.')
+
+emit('#section[Who was asked, and how]
+#grid(columns: (1fr, 1fr), gutter: 12pt,
+  card[
+    *%s students* from five UK universities (Durham, Glasgow, Northumbria, Sheffield Hallam, Sheffield) completed an anonymous online survey between September 2018 and July 2019. Average age was 21 (range 18 to 56), and %s%% were women.
+    #v(4pt)
+    Students were recruited through course-credit schemes, social media and faculty emails. Only complete responses were kept (a 76.5%% completion rate).
+  ],
+  card[
+    *Three standard questionnaires, each a sum of items:*
+    #v(2pt)
+    #text(fill: purple)[*Loneliness* (UCLA Loneliness Scale): 20 items, score 20 to 80]
+    #v(1pt)
+    #text(fill: teal)[*Depression* (PHQ-9): 9 items, score 0 to 27]
+    #v(1pt)
+    #text(fill: coral)[*Anxiety* (GAD-7): 7 items, score 0 to 21]
+    #v(2pt)
+    Higher always means more of the feeling. Depression and anxiety refer to the past two weeks.
+  ]
+)', format(n_all, big.mark = ","), pct_f)
+```
+
+```{=typst}
+#section(col: teal)[Finding 1: lonelier students report more depression and anxiety]
+Each cell below is a group of students; darker cells mean more students. As loneliness goes up, so do symptoms, in a steady, nearly straight-line pattern.
+#v(4pt)
+#image("figures/fig_hex.png", width: 100%)
+```
+
+```{r find23, results='asis'}
+lo <- grp[1, ]; hi <- grp[3, ]
+emit('#grid(columns: (1fr, 1fr), gutter: 14pt,
+[
+  #text(size: 13pt, weight: "bold", fill: coral)[Finding 2: lonely students far more often screen positive]
+  #line(length: 100%%, stroke: 1.5pt + coral)
+  #v(2pt)
+  A score of 10 or more is a common screening point for at least *moderate* symptoms (not a diagnosis). Among students who were not lonely, *%s* met it for depression and *%s* for anxiety. Among the lonely group, that rose to *%s* and *%s*.
+  #v(4pt)
+  #image("figures/fig_bars.png", width: 100%%)
+],
+[
+  #text(size: 13pt, weight: "bold", fill: purple)[Finding 3: the link holds in every group]
+  #line(length: 100%%, stroke: 1.5pt + purple)
+  #v(2pt)
+  Each dot is the loneliness link (r) in one group of students: large in every group, and stronger for depression than anxiety in each one. Even after accounting for sleep, age and sex, a student who is one standard deviation lonelier (about %s points) scores about *%s points higher on depression* (of 27) and *%s points higher on anxiety* (of 21).
+  #v(4pt)
+  #image("figures/fig_robust.png", width: 100%%)
+]
+)',
+  pct(lo$dep), pct(lo$anx), pct(hi$dep), pct(hi$anx),
+  round(sd_l), sprintf("%.1f", adj_d), sprintf("%.1f", adj_a))
+```
+
+```{=typst}
+#section(col: teal)[What this means, and what it does not]
+#grid(columns: (1fr, 1fr), gutter: 12pt,
+  card(col: teal)[
+    *What we can say*
+    - Lonelier students tend to report more depression and anxiety, and the link is strong.
+    - The link appears in women and men, undergraduates and postgraduates (a little weaker for anxiety in men).
+    - Loneliness is a little more tightly tied to low mood than to worry.
+  ],
+  card(col: coral)[
+    *What we cannot say*
+    - That loneliness *causes* depression or anxiety. Depression can also make people withdraw. These data are one snapshot, so they cannot tell which comes first.
+    - That this applies to all students. The sample is mostly young, female undergraduates who chose to take part.
+    - Scores are self-reported screening questionnaires, not clinical diagnoses.
+  ]
+)
+```
+
+```{r footer, results='asis'}
+emit('#v(10pt)
+#block(width: 100%%, fill: luma(240), radius: 8pt, inset: 12pt)[
+  #text(size: 8pt)[
+    *Data:* Akram, U., Irvine, K., Gardani, M., Allen, S., Akram, A., & Stevenson, J. C. (2023). Prevalence of anxiety, depression, mania, insomnia, stress, suicidal ideation, psychotic experiences, & loneliness in UK university students. _Scientific Data, 10_, 621. https://doi.org/10.1038/s41597-023-02520-5. Data files: https://doi.org/10.6084/m9.figshare.24052236.v2 (CC BY 4.0).
+    #v(2pt)
+    *Analysis:* all %s students; Pearson correlations (Spearman gave the same picture); adjusted estimates from linear regression (one student coded as another sex is left out of the adjusted models). Loneliness groups use the cut-offs suggested by the dataset authors. Full exploration in the accompanying exploratory notebook.
+  ]
+]', format(n_all, big.mark = ","))
+```

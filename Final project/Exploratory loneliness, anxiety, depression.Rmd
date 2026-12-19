@@ -1,0 +1,329 @@
+---
+title: "Exploratory Analysis: Loneliness, Anxiety and Depression in University Students"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 7, fig.height = 4.5)
+library(tidyverse)
+library(readxl)
+library(patchwork)
+library(broom)
+theme_set(theme_minimal(base_size = 12))
+```
+
+## 0. Goal of this document
+
+**Research question:** Do students who feel lonelier report more anxiety and depression?
+
+This file is my *exploration* notebook. It documents how I got to know the data, checked for problems,
+and decided what to communicate in the final infographic. Some paths here were dead ends, and I say so where that happened.
+
+**Data:** Akram et al. (2023), *Data on the prevalence of psychiatric symptoms in UK university students*, Scientific Data.
+Variables are described in `Variable_codes_and_abbreviations_.pdf`.
+
+## 1. Load the data and look at its structure
+
+```{r load}
+raw <- read_excel("Akram_et_al_2023_Student_MH_Data_UK_SciData.xlsx", guess_max = 5000)
+dim(raw)
+```
+
+The file has one row per student (1,408 rows) and 112 columns: demographics, item-level responses,
+and pre-computed summed scores. I only need the summed scores for my question, but I will check that
+they really are sums of the items before I trust them.
+
+```{r score-check}
+# Do the pre-computed totals equal the sums of the item responses?
+check <- raw |>
+  transmute(
+    gad_ok  = GAD7_Anxiety == rowSums(across(GAD7_1:GAD7_7)),
+    phq_ok  = PHQ9_Depression == rowSums(across(PHQ_1:PHQ_9)),
+    ucla_ok = UCLA3_Loneliness == rowSums(across(UCLA3_1:UCLA3_20))
+  )
+colMeans(check, na.rm = TRUE)
+```
+
+```{r score-diff}
+raw |>
+  mutate(gad_diff  = GAD7_Anxiety - rowSums(across(GAD7_1:GAD7_7)),
+         phq_diff  = PHQ9_Depression - rowSums(across(PHQ_1:PHQ_9)),
+         ucla_diff = UCLA3_Loneliness - rowSums(across(UCLA3_1:UCLA3_20))) |>
+  summarise(across(ends_with("_diff"), list(max_abs_diff = ~max(abs(.x), na.rm = TRUE),
+                                            n_na = ~sum(is.na(.x)))))
+```
+
+The anxiety and depression totals match the raw item sums exactly. The loneliness total also matches
+wherever all 20 items are present, but 3 students have an `NA` item sum (a missing item) even though
+they have a total, so their total was computed by the authors in some other way (e.g., from the available items).
+That is only 3 of 1,408 students, so I keep them and note it.
+
+**Decision:** Use the authors' summed scores. They are consistent with the raw items and follow each
+questionnaire's published scoring.
+
+## 2. Pick and rename the variables I need
+
+```{r select}
+d <- raw |>
+  transmute(
+    id = row_number(),
+    age = Age,
+    sex = factor(Sex, levels = 1:3, labels = c("Male", "Female", "Other")),
+    course = factor(if_else(Course_Type == 1, "Undergraduate", "Postgraduate / other")),
+    institution = factor(Institution),
+    loneliness = UCLA3_Loneliness,
+    anxiety = GAD7_Anxiety,
+    depression = PHQ9_Depression,
+    stress = PSS_Stress,
+    sleep = SCI_Insomnia
+  )
+glimpse(d)
+```
+
+Sex coding: 1 = male, 2 = female. This is consistent with the dataset paper's reported ~83% female sample
+(1169 / 1408 = 83%). One participant is coded 3.
+
+## 3. Missing data and number of observations
+
+```{r missing}
+d |>
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") |>
+  filter(n_missing > 0)
+```
+
+```{r dups}
+sum(duplicated(raw))   # exact duplicate rows?
+```
+
+Only age (2 rows) and institution (15 rows) have missing values. None of my three main variables
+(loneliness, anxiety, depression) has any missing data, so I will use all **1,408 students** for the main
+analyses and let the 2 students missing age drop out only of models that use age.
+Each row is one student, measured once (cross-sectional), so observations are independent apart from
+possible clustering within institutions (checked later).
+
+## 4. Descriptive statistics
+
+```{r desc}
+d |>
+  summarise(across(c(age, loneliness, anxiety, depression, stress, sleep),
+                   list(mean = ~mean(.x, na.rm = TRUE), sd = ~sd(.x, na.rm = TRUE),
+                        min = ~min(.x, na.rm = TRUE), median = ~median(.x, na.rm = TRUE),
+                        max = ~max(.x, na.rm = TRUE)))) |>
+  pivot_longer(everything(), names_to = c("variable", "stat"), names_sep = "_") |>
+  pivot_wider(names_from = stat, values_from = value) |>
+  mutate(across(where(is.numeric), ~round(.x, 2)))
+```
+
+```{r desc-cats}
+d |> count(sex) |> mutate(pct = round(100 * n / sum(n), 1))
+d |> count(course) |> mutate(pct = round(100 * n / sum(n), 1))
+d |> count(institution) |> mutate(pct = round(100 * n / sum(n), 1))
+```
+
+The sample is mostly young (median 20) women undergraduates. Ages range up to 56, so age is right-skewed.
+Possible ranges: UCLA loneliness 20 to 80, GAD-7 0 to 21, PHQ-9 0 to 27.
+
+## 5. Distributions of the key variables
+
+```{r dists, fig.height=3.5, fig.width=9}
+dist_plot <- function(v, lab, fill) {
+  ggplot(d, aes(.data[[v]])) +
+    geom_histogram(bins = 25, fill = fill, colour = "white") +
+    labs(x = lab, y = "Students")
+}
+dist_plot("loneliness", "Loneliness (UCLA-3)", "#6a4c93") +
+  dist_plot("anxiety", "Anxiety (GAD-7)", "#e76f51") +
+  dist_plot("depression", "Depression (PHQ-9)", "#264653")
+```
+
+Loneliness is roughly symmetric. Anxiety and depression are broad with no strong floor or ceiling effect,
+though there is a small pile-up of low scores. Because these distributions are not extremely skewed,
+Pearson correlations are reasonable, but I will confirm with Spearman below.
+
+```{r qq, fig.height=3.5, fig.width=9}
+d |>
+  pivot_longer(c(loneliness, anxiety, depression), names_to = "measure") |>
+  ggplot(aes(sample = value)) +
+  stat_qq() + stat_qq_line(colour = "red") +
+  facet_wrap(~measure, scales = "free")
+```
+
+## 6. Relationships between variables (multiple views)
+
+### 6a. Correlation matrix
+
+```{r cor}
+cm <- d |> select(age, loneliness, anxiety, depression, stress, sleep) |>
+  cor(use = "pairwise.complete.obs")
+round(cm, 2)
+```
+
+```{r cor-plot}
+as.data.frame(as.table(cm)) |>
+  ggplot(aes(Var1, Var2, fill = Freq)) +
+  geom_tile() +
+  geom_text(aes(label = round(Freq, 2)), size = 3.5) +
+  scale_fill_gradient2(low = "#2a9d8f", mid = "white", high = "#e76f51", limits = c(-1, 1)) +
+  labs(x = NULL, y = NULL, fill = "r")
+```
+
+Loneliness correlates **.55 with anxiety** and **.64 with depression**. Anxiety and depression
+correlate .77 with each other, which matters: some of the loneliness link may be shared "general distress."
+
+### 6b. Scatterplots (points, then density, because 1,408 points overplot)
+
+```{r scatter, fig.width=9, fig.height=4}
+p1 <- ggplot(d, aes(loneliness, anxiety)) + geom_point(alpha = .25) +
+  geom_smooth(method = "lm", colour = "#e76f51") + labs(title = "Points + linear fit")
+p2 <- ggplot(d, aes(loneliness, anxiety)) + geom_hex(bins = 25) +
+  scale_fill_viridis_c() + labs(title = "Hexbin (density)")
+p1 + p2
+```
+
+```{r scatter-dep, fig.width=9, fig.height=4}
+p3 <- ggplot(d, aes(loneliness, depression)) + geom_point(alpha = .25) +
+  geom_smooth(method = "lm", colour = "#264653") + labs(title = "Points + linear fit")
+p4 <- ggplot(d, aes(loneliness, depression)) + geom_hex(bins = 25) +
+  scale_fill_viridis_c() + labs(title = "Hexbin (density)")
+p3 + p4
+```
+
+### 6c. Is the relationship really linear?
+
+```{r loess, fig.width=9, fig.height=4}
+(ggplot(d, aes(loneliness, anxiety)) + geom_smooth(method = "loess", colour = "#e76f51") +
+   geom_smooth(method = "lm", colour = "grey40", linetype = 2)) +
+(ggplot(d, aes(loneliness, depression)) + geom_smooth(method = "loess", colour = "#264653") +
+   geom_smooth(method = "lm", colour = "grey40", linetype = 2))
+```
+
+LOESS curves track the straight line closely, so a linear summary is fair. (Dead end avoided: I considered
+a quadratic term but the curve gives no reason for one.)
+
+### 6d. Binned view: loneliness quartiles
+
+```{r quartiles}
+d <- d |> mutate(lonely_q = factor(ntile(loneliness, 4),
+                                   labels = c("Q1 least lonely", "Q2", "Q3", "Q4 most lonely")))
+d |> group_by(lonely_q) |>
+  summarise(n = n(), range = paste(min(loneliness), max(loneliness), sep = "–"),
+            mean_anx = mean(anxiety), mean_dep = mean(depression))
+```
+
+```{r box, fig.width=9, fig.height=4}
+d |> pivot_longer(c(anxiety, depression), names_to = "outcome") |>
+  ggplot(aes(lonely_q, value, fill = outcome)) +
+  geom_boxplot(position = position_dodge(.8), width = .7) +
+  scale_fill_manual(values = c(anxiety = "#e76f51", depression = "#264653")) +
+  labs(x = "Loneliness quartile", y = "Symptom score")
+```
+
+### 6e. Clinical cutoffs
+
+GAD-7 and PHQ-9 scores of 10 or more are commonly used as the threshold for at least moderate symptoms.
+(This is a screening cutoff, not a diagnosis.)
+
+```{r cutoff}
+d <- d |> mutate(anx_mod = anxiety >= 10, dep_mod = depression >= 10)
+mean(d$anx_mod); mean(d$dep_mod)
+
+cut_tab <- d |> group_by(lonely_q) |>
+  summarise(anxiety = mean(anx_mod), depression = mean(dep_mod))
+cut_tab
+```
+
+```{r cutoff-plot}
+cut_tab |> pivot_longer(-lonely_q) |>
+  ggplot(aes(lonely_q, value, fill = name)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(anxiety = "#e76f51", depression = "#264653")) +
+  labs(x = "Loneliness quartile", y = "Share scoring 10+", fill = NULL)
+```
+
+The share of students above the cutoff rises steeply across loneliness quartiles for both outcomes.
+
+## 7. Does the relationship hold up? (robustness checks)
+
+### 7a. Rank correlation and confidence intervals
+
+```{r robust}
+tibble(
+  outcome = c("anxiety", "depression"),
+  pearson = c(cor(d$loneliness, d$anxiety), cor(d$loneliness, d$depression)),
+  spearman = c(cor(d$loneliness, d$anxiety, method = "spearman"),
+               cor(d$loneliness, d$depression, method = "spearman")),
+  ci_low = c(cor.test(d$loneliness, d$anxiety)$conf.int[1], cor.test(d$loneliness, d$depression)$conf.int[1]),
+  ci_high = c(cor.test(d$loneliness, d$anxiety)$conf.int[2], cor.test(d$loneliness, d$depression)$conf.int[2])
+) |> mutate(across(where(is.numeric), ~round(.x, 2)))
+```
+
+### 7b. By sex and by course level
+
+The anxiety link is noticeably weaker in men (about .44) than in women (about .58); the depression link is similar (.58 vs .65).
+
+```{r subgroups}
+d |> filter(sex != "Other") |>
+  group_by(sex) |>
+  summarise(n = n(), r_anx = cor(loneliness, anxiety), r_dep = cor(loneliness, depression))
+d |> group_by(course) |>
+  summarise(n = n(), r_anx = cor(loneliness, anxiety), r_dep = cor(loneliness, depression))
+```
+
+### 7c. By institution (clustering check)
+
+```{r inst, fig.height=3.5}
+d |> filter(!is.na(institution)) |>
+  group_by(institution) |>
+  summarise(n = n(), r_anx = cor(loneliness, anxiety), r_dep = cor(loneliness, depression)) |>
+  pivot_longer(starts_with("r_")) |>
+  ggplot(aes(institution, value, fill = name)) + geom_col(position = "dodge") +
+  scale_fill_manual(values = c(r_anx = "#e76f51", r_dep = "#264653")) +
+  labs(x = "Institution (coded)", y = "r with loneliness", fill = NULL)
+```
+
+The correlation is positive and substantial at every institution (roughly .4 to .6 for anxiety and .5 to .7 for depression),
+so clustering is unlikely to drive the result. (Institution 3 has only 29 students, so its estimate is noisy.)
+
+### 7d. Adjusting for age, sex and sleep
+
+Sleep matters because poor sleep correlates with all three measures. If it explains the loneliness link,
+the coefficient should shrink.
+
+```{r models}
+m_anx <- lm(anxiety ~ scale(loneliness) + age + sex + sleep, data = filter(d, sex != "Other"))
+m_dep <- lm(depression ~ scale(loneliness) + age + sex + sleep, data = filter(d, sex != "Other"))
+bind_rows(tidy(m_anx, conf.int = TRUE) |> mutate(outcome = "anxiety"),
+          tidy(m_dep, conf.int = TRUE) |> mutate(outcome = "depression")) |>
+  mutate(across(where(is.numeric), ~round(.x, 3)))
+```
+
+```{r r2}
+c(anxiety_R2 = summary(m_anx)$r.squared, depression_R2 = summary(m_dep)$r.squared)
+```
+
+A one-SD increase in loneliness (about 12 points) goes with roughly +2.5 GAD-7 points and +3 PHQ-9 points
+even after adjusting for age, sex and sleep, so the link survives.
+
+```{r resid, fig.width=9, fig.height=3.5}
+par(mfrow = c(1, 2)); plot(m_anx, which = 1); plot(m_dep, which = 1)
+```
+
+Residuals look reasonable (mild fanning at most).
+
+## 8. What I decided to communicate
+
+1. Lead with the plain relationship (scatter / quartile view), because the audience is general readers.
+2. Show that loneliness tracks **depression more strongly (r = .64) than anxiety (r = .55)**.
+3. Translate into the share of students above the screening cutoff by loneliness quartile.
+4. Add the honest caveats: cross-sectional (no causation), a mostly female undergraduate sample, self-report.
+
+**Dead ends:** a quadratic term (no support); item-level analyses (too detailed for the audience);
+stress and sleep as main outcomes (that was my earlier presentation's question, so I kept sleep only as a control).
